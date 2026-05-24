@@ -1,6 +1,7 @@
 """
 PDF Merger - Desktop application to convert and merge various file types into a single PDF.
 Supports: PDF, Images (JPG, PNG, BMP, GIF, TIFF, WEBP), DOCX
+Features: thumbnails, drag-to-reorder, double-click to open
 """
 
 import os
@@ -12,7 +13,7 @@ from pathlib import Path
 from tkinter import filedialog, messagebox
 
 import customtkinter as ctk
-from PIL import Image
+from PIL import Image, ImageDraw, ImageFont
 from pypdf import PdfWriter, PdfReader
 
 # Optional drag-and-drop support via tkinterdnd2
@@ -36,13 +37,26 @@ try:
 except ImportError:
     HAS_DOCX = False
 
+# Optional PDF thumbnail rendering via PyMuPDF
+try:
+    import fitz
+    HAS_FITZ = True
+except ImportError:
+    try:
+        import pymupdf as fitz
+        HAS_FITZ = True
+    except ImportError:
+        HAS_FITZ = False
+
 # ---------------------------------------------------------------------------
-# Supported file extensions
+# Constants
 # ---------------------------------------------------------------------------
 IMAGE_EXTS = {'.jpg', '.jpeg', '.png', '.bmp', '.gif', '.tiff', '.tif', '.webp'}
 DOCX_EXTS = {'.docx'}
 PDF_EXTS = {'.pdf'}
 ALL_SUPPORTED = IMAGE_EXTS | DOCX_EXTS | PDF_EXTS
+
+THUMB_W, THUMB_H = 44, 56
 
 # ---------------------------------------------------------------------------
 # Conversion helpers
@@ -75,51 +89,127 @@ def convert_docx_to_pdf(src: str, dst: str) -> None:
 
 
 # ---------------------------------------------------------------------------
-# UI – single file row
+# Thumbnail generation
+# ---------------------------------------------------------------------------
+
+def _make_placeholder(label: str, bg: str) -> Image.Image:
+    """Create a small colored placeholder image with a text label."""
+    img = Image.new("RGB", (THUMB_W, THUMB_H), bg)
+    draw = ImageDraw.Draw(img)
+    try:
+        font = ImageFont.truetype("arial.ttf", 11)
+    except Exception:
+        font = ImageFont.load_default()
+    bbox = draw.textbbox((0, 0), label, font=font)
+    tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
+    draw.text(((THUMB_W - tw) // 2, (THUMB_H - th) // 2), label, fill="white", font=font)
+    return img
+
+
+def generate_thumbnail(filepath: str) -> Image.Image:
+    """Return a PIL thumbnail for the given file."""
+    ext = Path(filepath).suffix.lower()
+    try:
+        if ext in IMAGE_EXTS:
+            img = Image.open(filepath)
+            img.thumbnail((THUMB_W, THUMB_H), Image.LANCZOS)
+            if img.mode in ('RGBA', 'LA', 'P'):
+                bg = Image.new("RGB", img.size, (40, 40, 40))
+                bg.paste(img, mask=img.split()[-1] if img.mode == 'RGBA' else None)
+                img = bg
+            elif img.mode != 'RGB':
+                img = img.convert('RGB')
+            return img
+        elif ext in PDF_EXTS and HAS_FITZ:
+            doc = fitz.open(filepath)
+            page = doc[0]
+            scale = min(THUMB_W / page.rect.width, THUMB_H / page.rect.height)
+            mat = fitz.Matrix(scale, scale)
+            pix = page.get_pixmap(matrix=mat)
+            img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
+            doc.close()
+            return img
+        elif ext in PDF_EXTS:
+            return _make_placeholder("PDF", "#c0392b")
+        elif ext in DOCX_EXTS:
+            return _make_placeholder("DOC", "#27ae60")
+    except Exception:
+        pass
+    return _make_placeholder("?", "#555555")
+
+
+# ---------------------------------------------------------------------------
+# UI – single file row (with thumbnail, drag handle, double-click)
 # ---------------------------------------------------------------------------
 
 class FileRow(ctk.CTkFrame):
-    """One row in the file list showing index, type badge, name, and action buttons."""
+    """One row: grip │ thumbnail │ index │ badge │ filename │ ✕ button."""
 
     _BADGE_COLORS = {"PDF": "#e74c3c", "Image": "#3498db", "DOCX": "#2ecc71"}
 
     def __init__(self, master, index: int, filepath: str,
-                 on_up, on_down, on_remove, **kw):
-        super().__init__(master, fg_color=("gray90", "gray17"), corner_radius=6, **kw)
+                 thumb_ctk, on_remove, **kw):
+        super().__init__(master, fg_color=("gray90", "gray17"),
+                         corner_radius=6, height=68, **kw)
+        self.pack_propagate(False)
         self.index = index
         self.filepath = filepath
 
         name = os.path.basename(filepath)
         ext = Path(filepath).suffix.lower()
         ftype = _type_label(ext)
+        display = (name[:36] + '…') if len(name) > 37 else name
+
+        # drag handle
+        self.grip = ctk.CTkLabel(self, text="⠿", width=22,
+                                 font=ctk.CTkFont(size=18), cursor="fleur",
+                                 text_color=("gray50", "gray60"))
+        self.grip.pack(side="left", padx=(6, 2))
+
+        # thumbnail
+        if thumb_ctk:
+            self.thumb_lbl = ctk.CTkLabel(self, image=thumb_ctk, text="",
+                                          width=THUMB_W, height=THUMB_H)
+            self.thumb_lbl.pack(side="left", padx=(2, 6))
+            self.thumb_lbl.bind("<Double-Button-1>", lambda _: self._open())
+        else:
+            self.thumb_lbl = None
 
         # index number
-        ctk.CTkLabel(self, text=f"{index + 1}.", width=30,
-                     font=ctk.CTkFont(size=13, weight="bold")).pack(side="left", padx=(10, 5))
+        self.idx_lbl = ctk.CTkLabel(self, text=f"{index + 1}.", width=26,
+                                    font=ctk.CTkFont(size=13, weight="bold"))
+        self.idx_lbl.pack(side="left", padx=(0, 4))
 
         # type badge
-        ctk.CTkLabel(self, text=ftype, width=55,
+        ctk.CTkLabel(self, text=ftype, width=50,
                      font=ctk.CTkFont(size=11),
                      fg_color=self._BADGE_COLORS.get(ftype, "#95a5a6"),
-                     corner_radius=4, text_color="white").pack(side="left", padx=5)
+                     corner_radius=4, text_color="white").pack(side="left", padx=4)
 
-        # filename (truncated if long)
-        display = (name[:45] + '…') if len(name) > 46 else name
-        ctk.CTkLabel(self, text=display, anchor="w",
-                     font=ctk.CTkFont(size=13)).pack(side="left", padx=10, fill="x", expand=True)
+        # filename – double-click to open
+        self.name_lbl = ctk.CTkLabel(self, text=display, anchor="w",
+                                     font=ctk.CTkFont(size=13), cursor="hand2")
+        self.name_lbl.pack(side="left", padx=8, fill="x", expand=True)
+        self.name_lbl.bind("<Double-Button-1>", lambda _: self._open())
 
-        # action buttons
-        bs = 28
-        ctk.CTkButton(self, text="▲", width=bs, height=bs,
-                      font=ctk.CTkFont(size=12),
-                      command=lambda: on_up(self.index)).pack(side="left", padx=2)
-        ctk.CTkButton(self, text="▼", width=bs, height=bs,
-                      font=ctk.CTkFont(size=12),
-                      command=lambda: on_down(self.index)).pack(side="left", padx=2)
-        ctk.CTkButton(self, text="✕", width=bs, height=bs,
+        # remove button
+        ctk.CTkButton(self, text="✕", width=28, height=28,
                       fg_color="#e74c3c", hover_color="#c0392b",
                       font=ctk.CTkFont(size=12),
                       command=lambda: on_remove(self.index)).pack(side="left", padx=(2, 10))
+
+    def _open(self):
+        try:
+            os.startfile(self.filepath)
+        except Exception as exc:
+            messagebox.showerror("Error", f"Cannot open file:\n{exc}")
+
+    def set_highlight(self, on: bool):
+        if on:
+            self.configure(fg_color=("gray80", "gray25"),
+                           border_width=2, border_color="#3498db")
+        else:
+            self.configure(fg_color=("gray90", "gray17"), border_width=0)
 
 
 # ---------------------------------------------------------------------------
@@ -132,14 +222,17 @@ class PDFMergerApp(_AppBase):
         super().__init__()
 
         self.title("PDF Merger")
-        self.geometry("720x620")
-        self.minsize(620, 500)
+        self.geometry("760x680")
+        self.minsize(660, 520)
 
         ctk.set_appearance_mode("dark")
         ctk.set_default_color_theme("blue")
 
         self.files: list[str] = []
         self._tmp = tempfile.mkdtemp(prefix="pdfmerger_")
+        self._thumb_cache: dict[str, ctk.CTkImage | None] = {}
+        self._rows: list[FileRow] = []
+        self._drag_idx: int | None = None
 
         self._build_ui()
 
@@ -154,8 +247,8 @@ class PDFMergerApp(_AppBase):
         # header
         ctk.CTkLabel(self, text="PDF Merger",
                      font=ctk.CTkFont(size=26, weight="bold")).pack(pady=(15, 2))
-        ctk.CTkLabel(self, text="Convert & merge files into a single PDF",
-                     font=ctk.CTkFont(size=13),
+        ctk.CTkLabel(self, text="Convert & merge files into a single PDF  ·  drag ⠿ to reorder  ·  double-click to open",
+                     font=ctk.CTkFont(size=12),
                      text_color="gray").pack(pady=(0, 8))
 
         # drop zone
@@ -214,7 +307,7 @@ class PDFMergerApp(_AppBase):
                                         command=self._start_merge)
         self._merge_btn.pack(padx=20, pady=(5, 15), fill="x")
 
-    # ---- Drag-and-drop -----------------------------------------------------
+    # ---- Drag-and-drop (from OS) -------------------------------------------
 
     def _setup_dnd(self):
         for w in (self._drop, self._drop_lbl):
@@ -290,9 +383,25 @@ class PDFMergerApp(_AppBase):
                                    "Unsupported / missing converter:\n" + "\n".join(skipped))
         self._refresh()
 
+    # ---- Thumbnail cache ---------------------------------------------------
+
+    def _get_thumb(self, filepath: str) -> ctk.CTkImage | None:
+        if filepath not in self._thumb_cache:
+            pil = generate_thumbnail(filepath)
+            if pil:
+                self._thumb_cache[filepath] = ctk.CTkImage(
+                    light_image=pil, dark_image=pil,
+                    size=(THUMB_W, THUMB_H))
+            else:
+                self._thumb_cache[filepath] = None
+        return self._thumb_cache[filepath]
+
+    # ---- List rebuild (full) -----------------------------------------------
+
     def _refresh(self):
         for w in self._list.winfo_children():
             w.destroy()
+        self._rows.clear()
 
         if not self.files:
             ctk.CTkLabel(self._list, text="No files added yet",
@@ -300,21 +409,80 @@ class PDFMergerApp(_AppBase):
             self._cnt.configure(text="0 files")
             return
 
-        self._cnt.configure(text=f"{len(self.files)} file{'s' if len(self.files) != 1 else ''}")
+        n = len(self.files)
+        self._cnt.configure(text=f"{n} file{'s' if n != 1 else ''}")
+
         for i, fp in enumerate(self.files):
-            FileRow(self._list, i, fp,
-                    on_up=self._move_up, on_down=self._move_down,
-                    on_remove=self._remove).pack(fill="x", pady=2, padx=2)
+            thumb = self._get_thumb(fp)
+            row = FileRow(self._list, i, fp, thumb, on_remove=self._remove)
+            row.pack(fill="x", pady=2, padx=2)
+            self._rows.append(row)
 
-    def _move_up(self, idx):
-        if idx > 0:
-            self.files[idx], self.files[idx - 1] = self.files[idx - 1], self.files[idx]
-            self._refresh()
+            # bind drag events on the grip handle
+            row.grip.bind("<ButtonPress-1>",
+                          lambda e, r=row: self._row_drag_start(e, r))
+            row.grip.bind("<B1-Motion>",
+                          lambda e, r=row: self._row_drag_motion(e, r))
+            row.grip.bind("<ButtonRelease-1>",
+                          lambda e, r=row: self._row_drag_end(e, r))
 
-    def _move_down(self, idx):
-        if idx < len(self.files) - 1:
-            self.files[idx], self.files[idx + 1] = self.files[idx + 1], self.files[idx]
-            self._refresh()
+    # ---- Drag-to-reorder (within list) -------------------------------------
+
+    def _row_drag_start(self, event, row: FileRow):
+        self._drag_idx = row.index
+        row.set_highlight(True)
+
+    def _row_drag_motion(self, event, _source_row: FileRow):
+        if self._drag_idx is None:
+            return
+
+        y = event.y_root
+        target = self._drag_idx
+
+        for i, row in enumerate(self._rows):
+            ry = row.winfo_rooty()
+            rh = row.winfo_height()
+            if ry <= y < ry + rh:
+                target = i
+                break
+        else:
+            # cursor above or below all rows
+            if self._rows:
+                if y < self._rows[0].winfo_rooty():
+                    target = 0
+                elif y >= self._rows[-1].winfo_rooty():
+                    target = len(self._rows) - 1
+
+        if target != self._drag_idx:
+            # move item in both self.files and self._rows
+            item = self.files.pop(self._drag_idx)
+            self.files.insert(target, item)
+
+            row_widget = self._rows.pop(self._drag_idx)
+            self._rows.insert(target, row_widget)
+
+            self._drag_idx = target
+            self._repack_rows()
+
+    def _row_drag_end(self, event, _source_row: FileRow):
+        if self._drag_idx is not None and 0 <= self._drag_idx < len(self._rows):
+            self._rows[self._drag_idx].set_highlight(False)
+        self._drag_idx = None
+
+    def _repack_rows(self):
+        """Re-pack existing row widgets in their new order (no destroy/create)."""
+        for row in self._rows:
+            row.pack_forget()
+        for i, row in enumerate(self._rows):
+            row.index = i
+            row.idx_lbl.configure(text=f"{i + 1}.")
+            row.pack(fill="x", pady=2, padx=2)
+            if i == self._drag_idx:
+                row.set_highlight(True)
+            else:
+                row.set_highlight(False)
+
+    # ---- List actions ------------------------------------------------------
 
     def _remove(self, idx):
         if 0 <= idx < len(self.files):
@@ -323,6 +491,7 @@ class PDFMergerApp(_AppBase):
 
     def _clear(self):
         self.files.clear()
+        self._thumb_cache.clear()
         self._refresh()
         self._prog.set(0)
         self._status.configure(text="Ready")
